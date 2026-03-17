@@ -137,6 +137,14 @@ namespace System.Windows.Forms {
         private StringSource stringSource;
         private bool fromHandleCreate = false;
 
+        // Guard against re-entrant SelectedIndexChanged caused by user code
+        private bool inOnSelectedIndexChanged;
+
+        // Suppress external selection events during internal bulk updates
+        private bool suppressSelectionEvents;
+        private bool inItemsClearInternal;
+        private bool inRefreshItems;
+        private int selectionUpdateCount;
         private ComboBoxChildListUiaProvider childListAccessibleObject;
         private ComboBoxChildEditUiaProvider childEditAccessibleObject;
         private ComboBoxChildTextUiaProvider childTextAccessibleObject;
@@ -991,10 +999,26 @@ namespace System.Windows.Forms {
                         OnTextChanged(EventArgs.Empty);
                     }
 
-                    OnSelectedItemChanged(EventArgs.Empty);
-                    OnSelectedIndexChanged(EventArgs.Empty);
+                    if (!suppressSelectionEvents) {
+                        OnSelectedItemChanged(EventArgs.Empty);
+                        OnSelectedIndexChanged(EventArgs.Empty);
+                    }
                 }
             }
+        }
+
+        internal void BeginSelectionUpdate()
+        {
+            selectionUpdateCount++;
+            suppressSelectionEvents = true;
+        }
+
+        internal void EndSelectionUpdate()
+        {
+            if (selectionUpdateCount > 0)
+                selectionUpdateCount--;
+            if (selectionUpdateCount == 0)
+                suppressSelectionEvents = false;
         }
 
         /// <summary>
@@ -2458,44 +2482,53 @@ namespace System.Windows.Forms {
         ///     that selectedIndexChanged events are correctly fired at all other times.
         /// </summary>
         protected override void OnSelectedIndexChanged(EventArgs e) {
-            base.OnSelectedIndexChanged(e);
-            EventHandler handler = (EventHandler)Events[EVENT_SELECTEDINDEXCHANGED];
-            if (handler != null) handler(this, e);
+            if (inOnSelectedIndexChanged || suppressSelectionEvents)
+                return;
 
-            if (dropDownWillBeClosed) {
-                // This is after-closing selection - do not focus on the list item
-                // and reset the state to announce the selections later.
-                dropDownWillBeClosed = false;
-            }
-            else {
-                var accessibleObject = AccessibilityObject as ComboBoxAccessibleObject;
-                if (accessibleObject != null) {
+            inOnSelectedIndexChanged = true;
+            try {
+                base.OnSelectedIndexChanged(e);
+                EventHandler handler = (EventHandler)Events[EVENT_SELECTEDINDEXCHANGED];
+                if (handler != null) handler(this, e);
 
-                    // Announce DropDown- and DropDownList-styled ComboBox item selection using keyboard
-                    // in case when Level 3 is enabled and DropDown is not in expanded state. Simple-styled
-                    // ComboBox selection is announced by TextProvider.
-                    if (DropDownStyle == ComboBoxStyle.DropDownList || DropDownStyle == ComboBoxStyle.DropDown) {
-                        if (dropDown) {
-                            accessibleObject.SetComboBoxItemFocus();
+                if (dropDownWillBeClosed) {
+                    // This is after-closing selection - do not focus on the list item
+                    // and reset the state to announce the selections later.
+                    dropDownWillBeClosed = false;
+                }
+                else {
+                    var accessibleObject = AccessibilityObject as ComboBoxAccessibleObject;
+                    if (accessibleObject != null) {
+
+                        // Announce DropDown- and DropDownList-styled ComboBox item selection using keyboard
+                        // in case when Level 3 is enabled and DropDown is not in expanded state. Simple-styled
+                        // ComboBox selection is announced by TextProvider.
+                        if (DropDownStyle == ComboBoxStyle.DropDownList || DropDownStyle == ComboBoxStyle.DropDown) {
+                            if (dropDown) {
+                                accessibleObject.SetComboBoxItemFocus();
+                            }
+
+                            accessibleObject.SetComboBoxItemSelection();
                         }
+                    }
+                }
 
-                        accessibleObject.SetComboBoxItemSelection();
+                // set the position in the dataSource, if there is any
+                // we will only set the position in the currencyManager if it is different
+                // from the SelectedIndex. Setting CurrencyManager::Position (even w/o changing it)
+                // calls CurrencyManager::EndCurrentEdit, and that will pull the dataFrom the controls
+                // into the backEnd. We do not need to do that.
+                //
+                // don't change the position if SelectedIndex is -1 because this indicates a selection not from the list.
+                if (this.DataManager != null && DataManager.Position != SelectedIndex) {
+                    //read this as "if everett or   (whidbey and selindex is valid)"
+                    if (!FormattingEnabled || SelectedIndex != -1) {
+                        this.DataManager.Position = this.SelectedIndex;
                     }
                 }
             }
-
-            // set the position in the dataSource, if there is any
-            // we will only set the position in the currencyManager if it is different
-            // from the SelectedIndex. Setting CurrencyManager::Position (even w/o changing it)
-            // calls CurrencyManager::EndCurrentEdit, and that will pull the dataFrom the controls
-            // into the backEnd. We do not need to do that.
-            //
-            // don't change the position if SelectedIndex is -1 because this indicates a selection not from the list.
-            if (this.DataManager != null && DataManager.Position != SelectedIndex) {
-                //read this as "if everett or   (whidbey and selindex is valid)"
-                if (!FormattingEnabled || SelectedIndex != -1) {
-                    this.DataManager.Position = this.SelectedIndex;
-                }
+            finally {
+                inOnSelectedIndexChanged = false;
             }
         }
 
@@ -2753,58 +2786,71 @@ namespace System.Windows.Forms {
         /// Reparses the objects, getting new text strings for them.
         /// </summary>
         protected override void RefreshItems() {
-
-            // Save off the selection and the current collection.
-            //
-            int selectedIndex = SelectedIndex;
-            ObjectCollection savedItems = itemsCollection;
-
-            itemsCollection = null;
-
-
-            object[] newItems = null;
-
-            // if we have a dataSource and a DisplayMember, then use it
-            // to populate the Items collection
-            //
-            if (this.DataManager != null && this.DataManager.Count != -1) {
-                newItems = new object[this.DataManager.Count];
-                for (int i = 0; i < newItems.Length; i++) {
-                    newItems[i] = this.DataManager[i];
-                }
-            }
-            else if (savedItems != null) {
-                newItems = new object[savedItems.Count];
-                savedItems.CopyTo(newItems, 0);
-            }
-            BeginUpdate();
-            try
+            if (inRefreshItems)
             {
-                // Clear the items.
+                return;
+            }
+
+            inRefreshItems = true;
+            BeginSelectionUpdate();
+            try {
+                // Save off the selection and the current collection.
                 //
-                if (IsHandleCreated)
-                {
-                    NativeClear();
-                }
-                // Store the current list of items
+                int selectedIndex = SelectedIndex;
+                ObjectCollection savedItems = itemsCollection;
+
+                itemsCollection = null;
+
+
+                object[] newItems = null;
+
+                // if we have a dataSource and a DisplayMember, then use it
+                // to populate the Items collection
                 //
-                if (newItems != null)
-                {
-                    Items.AddRangeInternal(newItems);
+                if (this.DataManager != null && this.DataManager.Count != -1) {
+                    newItems = new object[this.DataManager.Count];
+                    for (int i = 0; i < newItems.Length; i++) {
+                        newItems[i] = this.DataManager[i];
+                    }
                 }
-                if (this.DataManager != null)
-                {
-                    // put the selectedIndex in sync w/ the position in the dataManager
-                    this.SelectedIndex = this.DataManager.Position;
+                else if (savedItems != null) {
+                    newItems = new object[savedItems.Count];
+                    savedItems.CopyTo(newItems, 0);
                 }
-                else
+                BeginUpdate();
+                try
                 {
-                    SelectedIndex = selectedIndex;
+                    // Clear the items.
+                    //
+                    if (IsHandleCreated)
+                    {
+                        NativeClear();
+                    }
+                    // Store the current list of items
+                    //
+                    if (newItems != null)
+                    {
+                        Items.AddRangeInternal(newItems);
+                    }
+                    if (this.DataManager != null)
+                    {
+                        // put the selectedIndex in sync w/ the position in the dataManager
+                        this.SelectedIndex = this.DataManager.Position;
+                    }
+                    else
+                    {
+                        SelectedIndex = selectedIndex;
+                    }
+                }
+                finally
+                {
+                    EndUpdate();
                 }
             }
             finally
             {
-                EndUpdate();
+                EndSelectionUpdate();
+                inRefreshItems = false;
             }
         }
 
@@ -3294,7 +3340,8 @@ namespace System.Windows.Forms {
                     break;
                 case NativeMethods.CBN_SELCHANGE:
                     UpdateText();
-                    OnSelectedIndexChanged(EventArgs.Empty);
+                    if (!suppressSelectionEvents)
+                        OnSelectedIndexChanged(EventArgs.Empty);
                     break;
                 case NativeMethods.CBN_SELENDOK:
                     OnSelectionChangeCommittedInternal(EventArgs.Empty);
@@ -3709,6 +3756,7 @@ namespace System.Windows.Forms {
             private ComboBox owner;
             private ArrayList innerList;
             private IComparer comparer;
+            private bool inClearInternal;
 
             public ObjectCollection(ComboBox owner) {
                 this.owner = owner;
@@ -3840,12 +3888,14 @@ namespace System.Windows.Forms {
             public void AddRange(object[] items) {
                 owner.CheckNoDataSource();
                 owner.BeginUpdate();
+                owner.BeginSelectionUpdate();
                 try
                 {
                     AddRangeInternal(items);
                 }
                 finally
                 {
+                    owner.EndSelectionUpdate();
                     owner.EndUpdate();
                 }
             }
@@ -3895,16 +3945,33 @@ namespace System.Windows.Forms {
             }
 
             internal void ClearInternal() {
-
-                if (owner.IsHandleCreated) {
-                    owner.NativeClear();
+                if (inClearInternal || owner.inItemsClearInternal)
+                {
+                    return;
                 }
 
-                InnerList.Clear();
-                owner.selectedIndex = -1;
-                if (owner.AutoCompleteSource == AutoCompleteSource.ListItems)
-                {
-                    owner.SetAutoComplete(false, true /*recreateHandle*/);
+                inClearInternal = true;
+                owner.inItemsClearInternal = true;
+                owner.BeginUpdate();
+                owner.BeginSelectionUpdate();
+                try {
+
+                    if (owner.IsHandleCreated) {
+                        owner.NativeClear();
+                    }
+
+                    InnerList.Clear();
+                    owner.selectedIndex = -1;
+                    if (owner.AutoCompleteSource == AutoCompleteSource.ListItems)
+                    {
+                        owner.SetAutoComplete(false, true /*recreateHandle*/);
+                    }
+                }
+                finally {
+                    owner.EndSelectionUpdate();
+                    owner.EndUpdate();
+                    owner.inItemsClearInternal = false;
+                    inClearInternal = false;
                 }
             }
 
